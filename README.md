@@ -1,4 +1,4 @@
-# akikaze
+# Akikaze
 
 A FastAPI-like web framework built on [Soyokaze](https://github.com/nercone-dev/soyokaze).
 
