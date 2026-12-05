@@ -3,7 +3,9 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import itertools
 import json
+import re
 import types
 import typing
 from types import TracebackType
@@ -30,12 +32,23 @@ class RequestContext:
     MISSING: ClassVar[Any] = Param.MISSING
     """What a value the request does not carry is read as."""
 
-    def __init__(self, request: Request, stack: contextlib.AsyncExitStack, *, websocket: Optional[WebSocketConnection] = None, embed: bool = False, form_limits: Optional[soyokaze.MultipartLimits] = None) -> None:
+    JSON_MAX_DEPTH: ClassVar[int] = 512
+    """How deeply a JSON body may nest arrays and objects by default."""
+
+    # A string left open runs to the end of the text, so that every match
+    # succeeds: a pattern that needs the closing quote would rescan the rest
+    # from every quote of an unterminated string, in quadratic time.
+    JSON_STRING: ClassVar["re.Pattern[str]"] = re.compile(r'"[^"\\]*(?:\\.?[^"\\]*)*(?:"|\Z)', re.DOTALL)
+    JSON_NOT_BRACKET: ClassVar["re.Pattern[str]"] = re.compile(r"[^\[\]{}]+")
+    JSON_STEP: ClassVar[Dict[str, int]] = {"[": 1, "{": 1, "]": -1, "}": -1}
+
+    def __init__(self, request: Request, stack: contextlib.AsyncExitStack, *, websocket: Optional[WebSocketConnection] = None, embed: bool = False, form_limits: Optional[soyokaze.MultipartLimits] = None, json_max_depth: int = JSON_MAX_DEPTH) -> None:
         self.request: Request = request
         self.stack: contextlib.AsyncExitStack = stack
         self.websocket: Optional[WebSocketConnection] = websocket
         self.embed: bool = embed
         self.form_limits: Optional[soyokaze.MultipartLimits] = form_limits
+        self.json_max_depth: int = json_max_depth
         self.cache: Dict[Callable[..., Any], Any] = {}
         # Any: a dependency's result is whatever it returns.
         self.query: Optional[Dict[str, List[str]]] = None
@@ -83,16 +96,33 @@ class RequestContext:
         if media and media != "application/json" and not media.endswith("+json"):
             raise HTTPException(415, f"the body is {media}, not application/json")
         try:
-            self.body = json.loads(data, parse_constant=RequestContext.refuse_constant)
-        except json.JSONDecodeError as error:
-            raise RequestValidationError([Issue(("body", error.pos), f"JSON decode error: {error.msg}", "json_invalid")]) from None
+            # RFC 8259 §8.1: UTF-8; a byte order mark may be ignored.
+            text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             raise RequestValidationError([Issue(("body",), "JSON decode error: the body is not UTF-8", "json_invalid")]) from None
+        # Fewer opening brackets than the limit cannot nest past it; counting
+        # them is far cheaper than measuring the depth.
+        if text.count("[") + text.count("{") > self.json_max_depth and RequestContext.json_depth(text) > self.json_max_depth:
+            raise RequestValidationError([Issue(("body",), f"JSON decode error: arrays and objects nest deeper than {self.json_max_depth}", "json_invalid")])
+        try:
+            self.body = json.loads(text, parse_constant=RequestContext.refuse_constant)
+        except json.JSONDecodeError as error:
+            raise RequestValidationError([Issue(("body", error.pos), f"JSON decode error: {error.msg}", "json_invalid")]) from None
         except (ValueError, RecursionError) as error:
             # A number past Python's digit limit, a NaN or Infinity, or
-            # nesting deeper than the parser's recursion allows.
+            # nesting deeper than the parser can follow under a raised
+            # json_max_depth.
             raise RequestValidationError([Issue(("body",), f"JSON decode error: {error}", "json_invalid")]) from None
         return self.body
+
+    @classmethod
+    def json_depth(cls, text: str) -> int:
+        """How deeply the arrays and objects of the JSON text ``text`` nest:
+        ``0`` for a scalar, ``1`` for ``[]`` or ``{}``. Brackets inside
+        strings do not count. It does not check that ``text`` is JSON, and
+        unlike the parser it uses no recursion, so any depth is measured."""
+        brackets = cls.JSON_NOT_BRACKET.sub("", cls.JSON_STRING.sub("", text))
+        return max(itertools.accumulate(map(cls.JSON_STEP.__getitem__, brackets)), default=0)
 
     @classmethod
     def refuse_constant(cls, name: str) -> Any:

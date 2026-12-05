@@ -3,12 +3,14 @@
 import dataclasses
 import gzip
 import json
+import time
 from typing import Any, AsyncIterator, Dict, Iterator, NewType, Optional, Tuple, Union
 
 import pytest
 import soyokaze
 
-from akikaze import Akikaze, Converter, Depends, Encoder, Form, HTTPException, PathPattern, Query, Response, ValidationError, WebSocketException
+from akikaze import Akikaze, Body, Converter, Depends, Encoder, Form, HTTPException, PathPattern, Query, Response, ValidationError, WebSocketException
+from akikaze.dependant import RequestContext
 from helpers import Call
 
 @dataclasses.dataclass
@@ -82,6 +84,39 @@ class TestHostileInput:
             return None
 
         assert Call.json(app, "POST", "/", body='{"a": ' + "[" * 100000 + "]" * 100000 + "}")[0] == 422
+
+    @pytest.mark.parametrize("limit", [1, 3, 512])
+    def test_json_depth_limit_is_exact(self, limit: int) -> None:
+        # The limit does not depend on the interpreter's stack: Python 3.14
+        # parses far deeper JSON than 3.13 when the stack is large.
+        app = Akikaze(json_max_depth=limit)
+
+        @app.post("/")
+        async def root(data: Any = Body()) -> None:
+            return None
+
+        assert Call.json(app, "POST", "/", body="[" * limit + "]" * limit)[0] == 200
+        assert Call.json(app, "POST", "/", body="[" * (limit + 1) + "]" * (limit + 1))[0] == 422
+
+    def test_brackets_in_strings_do_not_nest(self) -> None:
+        app = Akikaze(json_max_depth=1)
+
+        @app.post("/")
+        async def root(data: Any = Body()) -> Any:
+            return data
+
+        assert Call.json(app, "POST", "/", body=json.dumps(["[[{{", "\\\"[", "]]}}"])) == (200, ["[[{{", "\\\"[", "]]}}"])
+
+    @pytest.mark.parametrize("text, depth", [("1", 0), ('"[{"', 0), ("[]", 1), ("{}", 1), ('{"a": [1, {"b": "]"}]}', 3), ('[[], [[]]]', 3)])
+    def test_json_depth(self, text: str, depth: int) -> None:
+        assert RequestContext.json_depth(text) == depth
+
+    @pytest.mark.parametrize("tail", ['\\"' * 1000000, "\\" * 2000001])
+    def test_unterminated_string_is_measured_in_linear_time(self, tail: str) -> None:
+        # A quadratic scan took seconds for 40 KB of this; 2 MB must not.
+        started = time.monotonic()
+        assert RequestContext.json_depth("[" * 513 + '"' + tail) == 513
+        assert time.monotonic() - started < 2
 
     def test_huge_integer_for_float_is_422(self) -> None:
         with pytest.raises(ValidationError):

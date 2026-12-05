@@ -8,6 +8,7 @@ import soyokaze
 from soyokaze import CloseCode, JSONResponse, Port, Response, ServerConfig, WebSocketConnection
 
 from .bind import Bind
+from .dependant import RequestContext
 from .exceptions import HTTPException, RequestValidationError, WebSocketException
 from .params import Depends
 from .pattern import PathPattern
@@ -33,10 +34,11 @@ class Akikaze(Router, soyokaze.Handler):
     ``dependencies`` run before every endpoint. ``websocket_any_origin`` is
     Soyokaze's switch: ``False`` refuses WebSocket handshakes from pages on
     other hosts. ``form_limits`` bound the forms read for :class:`Form`
-    parameters.
+    parameters. ``json_max_depth`` is how deeply a JSON body may nest arrays
+    and objects; a deeper one is answered ``422``.
     """
 
-    def __init__(self, *, dependencies: Sequence[Depends] = (), lifespan: Optional[Lifespan] = None, websocket_any_origin: bool = False, form_limits: Optional[soyokaze.MultipartLimits] = None) -> None:
+    def __init__(self, *, dependencies: Sequence[Depends] = (), lifespan: Optional[Lifespan] = None, websocket_any_origin: bool = False, form_limits: Optional[soyokaze.MultipartLimits] = None, json_max_depth: int = RequestContext.JSON_MAX_DEPTH) -> None:
         Router.__init__(self, dependencies=dependencies)
         self.middlewares: List[Middleware] = []
         self.chain: Handler = self.dispatch
@@ -47,6 +49,7 @@ class Akikaze(Router, soyokaze.Handler):
         self.lifespan: Optional[Lifespan] = lifespan
         self.websocket_any_origin: bool = websocket_any_origin
         self.form_limits: Optional[soyokaze.MultipartLimits] = form_limits
+        self.json_max_depth: int = json_max_depth
 
     @staticmethod
     def wrap_middleware(middleware: Middleware, next_handler: Handler) -> Handler:
@@ -126,7 +129,7 @@ class Akikaze(Router, soyokaze.Handler):
                     raise HTTPException(405, headers={"allow": ", ".join(sorted(allowed))})
                 raise HTTPException(404)
             request.path_params = params
-            return await route.handle(request, self.form_limits)
+            return await route.handle(request, self.form_limits, self.json_max_depth)
         except Exception as error:
             handler = self.find_exception_handler(type(error))
             if handler is None:

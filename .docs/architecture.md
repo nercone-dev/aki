@@ -116,9 +116,40 @@ signals did nothing at all.
 
 Every way a client can make conversion fail is a `ValidationError`
 (`422`) or an `HTTPException`: integers past `sys.get_int_max_str_digits()`,
-float overflow, JSON nesting past the recursion limit, `NaN`/`Infinity`
+float overflow, JSON nesting past `json_max_depth`, `NaN`/`Infinity`
 (refused by `parse_constant`, RFC 8259 §6). A 500 prints a traceback, so
 leaving any of these as a 500 would let a client fill the logs.
+
+JSON nesting is bounded by Akikaze itself (`Akikaze(json_max_depth=...)`,
+512 by default), not by the parser. Up to Python 3.13 the C parser raised
+`RecursionError` at the recursion limit (about 1000), and that was the bound.
+Python 3.14 checks the C stack instead, so the depth it parses depends on the
+machine: 100000 nested arrays were parsed on a GitHub Actions runner but
+refused on macOS and in a `python:3.14-slim` container (8 MiB stack). The
+bound a client meets must not change with the interpreter or the host, and a
+value that deep can still fail later in recursive Python code (conversion,
+encoding) as a 500. So `RequestContext.json_depth` measures the depth before parsing,
+without recursion: it removes strings, keeps only brackets and takes the
+maximum running sum. It is run only when the body has more opening brackets
+than the limit, which a count finds far faster; for a 10 MB body the
+measurement costs about twice the parse. 512 leaves room under Python's
+recursion limit for code that walks the value. Considered: catching
+`RecursionError` alone (the bound changes with the stack, as above), and
+walking the parsed value (the parse has already done the deep work, and the
+walk itself recurses).
+
+The body is decoded as UTF-8 before parsing (RFC 8259 §8.1), ignoring a byte
+order mark, which §8.1 allows. `json.loads` on bytes also accepts UTF-16 and
+UTF-32, but measuring their depth correctly would mean detecting the encoding
+the way `json` does internally, and RFC 8259 does not allow them between
+systems; they are now answered `422`. So is UTF-8 that encodes a surrogate
+(`ED A0 80`), which `json.loads` on bytes accepted through `surrogatepass`.
+
+The pattern that removes strings lets a string left open run to the end of
+the text. A pattern that needs the closing quote fails on an unterminated
+string and is retried from every later quote, so a body of escaped quotes
+(`"\"\"\"…`) took quadratic time: 80 KB blocked the event loop for about 10
+seconds before the parser could refuse it.
 
 Bodies with a content coding are refused (`415`, `Accept-Encoding:
 identity`) rather than decoded: decoding would need a size bound against

@@ -156,8 +156,9 @@ raises `ValidationError`.
 
 A body parameter reads the body as JSON (`Content-Type` absent,
 `application/json`, or any `+json` type; another type is answered `415`).
-`NaN`, `Infinity`, numbers longer than Python's digit limit and nesting too
-deep to parse are answered `422`. A body with a `Content-Encoding` other than
+The body must be UTF-8 (RFC 8259 §8.1). `NaN`, `Infinity`, numbers longer
+than Python's digit limit and arrays or objects nested deeper than
+`Akikaze(json_max_depth=...)` (512 by default) are answered `422`. A body with a `Content-Encoding` other than
 `identity` is answered `415` with `Accept-Encoding: identity`, for forms too:
 it is not decoded. With
 one body parameter, the whole body is its value. With several, or with

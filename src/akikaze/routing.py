@@ -87,10 +87,10 @@ class Route:
         """This route under ``prefix``, with ``dependencies`` run first."""
         return Route(prefix + self.path, self.callback, methods=self.explicit_methods, status_code=self.status_code, response_class=self.response_class, dependencies=[*dependencies, *self.dependencies], name=self.name)
 
-    async def handle(self, request: Request, form_limits: Optional[soyokaze.MultipartLimits] = None) -> Response:
+    async def handle(self, request: Request, form_limits: Optional[soyokaze.MultipartLimits] = None, json_max_depth: int = RequestContext.JSON_MAX_DEPTH) -> Response:
         """Answers ``request``, whose ``path_params`` this route matched."""
         async with contextlib.AsyncExitStack() as stack:
-            context = RequestContext(request, stack, embed=self.embed, form_limits=form_limits)
+            context = RequestContext(request, stack, embed=self.embed, form_limits=form_limits, json_max_depth=json_max_depth)
             for guard, use_cache in self.guards:
                 await guard.resolve(context, use_cache)
             value = await self.dependant.solve(context)
