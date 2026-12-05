@@ -1,0 +1,39 @@
+name: Test
+
+# The package through nercone-dev/workflows: the lock file is current, the
+# package builds and the tests pass, on every supported Python. Runs on pushes
+# to main and on pull requests, and is called from release.yml.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# github.workflow is the caller's name when this runs from workflow_call;
+# "-test-" keeps this group apart from the caller's.
+concurrency:
+  group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    # security-events: write is for test-codeql, which uploads to code scanning.
+    permissions:
+      contents: read
+      security-events: write
+    uses: nercone-dev/workflows/.github/workflows/test.yml@main
+    with:
+      # Instead of GitHub's default setup, which cannot leave out tests.
+      test-codeql: true
+      codeql-languages: actions,python
+      codeql-paths-ignore: tests
+      test-python: true
+      # soyokaze needs Python 3.10 or later.
+      python-versions: "3.10 3.11 3.12 3.13 3.14"
+      test-osv: true
