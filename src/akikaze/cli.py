@@ -6,13 +6,16 @@ import sys
 import signal
 from typing import List, Optional, Tuple
 
+import soyokaze
 from modern import Logger
 from soyokaze import EventKind, PortKind, ServerConfig, ServerEvent
+from soyokaze.forwarded import TrustedProxies
 
 from .app import Akikaze
-from .bind import Bind
+from .bind import Bind, Inherited
 from .reload import Reloader, Watcher
 from .serving import BindError, Serving
+from .workers import Workers
 
 class CLI:
     """The ``akikaze`` command: serves an application named ``module:attribute``."""
@@ -24,18 +27,23 @@ class CLI:
     def parser(cls) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(prog="akikaze", description="Serve an Akikaze application with Soyokaze.")
         parser.add_argument("app", help="the application as module:attribute (attribute defaults to 'app')")
-        listen = parser.add_argument_group("where to listen", "With none of these, serves TCP on 127.0.0.1:8000. --host and --port add one TCP bind (and QUIC with --http3) to those --bind and --uds name.")
+        listen = parser.add_argument_group("where to listen", "With none of these, serves TCP on 127.0.0.1:8000. --host and --port add one TCP bind (and QUIC with --http3) to those --bind, --uds and --fd name.")
         listen.add_argument("--host", help=f"the address of the TCP bind (default: {cls.HOST}; '::' for every interface)")
         listen.add_argument("--port", type=int, help=f"the port of the TCP bind (default: {cls.PORT})")
         listen.add_argument("--http3", action="store_true", help="also serve HTTP/3 on the UDP port of --host and --port (needs --certificate)")
         listen.add_argument("--uds", action="append", default=[], metavar="PATH", help="listen on a Unix domain socket (repeatable)")
         listen.add_argument("--bind", "-b", action="append", default=[], metavar="BIND", help="listen on tcp://HOST:PORT, quic://HOST:PORT or unix:PATH; HOST:PORT is TCP, [ADDRESS]:PORT for IPv6 (repeatable)")
+        listen.add_argument("--fd", action="append", default=[], type=Inherited.parse, metavar="KIND:FD", help="serve a socket inherited open on descriptor FD, of KIND tcp, unix or quic (repeatable)")
+        listen.add_argument("--uds-mode", type=cls.mode, metavar="MODE", help="the file mode, in octal, Unix domain sockets are bound at (default: 660, the owner and its group)")
         tls = parser.add_argument_group("TLS")
         tls.add_argument("--certificate", help="a PEM certificate chain file, to serve over TLS")
         tls.add_argument("--key", help="the PEM private key file of --certificate")
         server = parser.add_argument_group("serving")
         server.add_argument("--shutdown-timeout", type=float, metavar="SECONDS", help="how long stopping lets requests finish before aborting them (default: 30; 0 waits as long as they take)")
         server.add_argument("--no-access-log", dest="access_log", action="store_false", help="do not log each request")
+        server.add_argument("--no-server-header", dest="server_header", action="store_false", help="send no 'Server: Soyokaze' field where the application set no Server")
+        server.add_argument("--workers", type=int, default=1, metavar="N", help="serve with N processes, which share the sockets (default: 1)")
+        server.add_argument("--forwarded-allow-ips", metavar="LIST", help="the proxies whose X-Forwarded-For, -Proto and -Host are believed: addresses or networks separated by commas, 'unix' for a peer on a Unix domain socket, '*' for every peer (default: none)")
         server.add_argument("--ready-fd", type=int, metavar="FD", help="write one byte to this file descriptor, then close it, once listening")
         server.add_argument("--stop-fd", type=int, metavar="FD", help="stop (as on SIGTERM) when this file descriptor reaches end of file")
         reload = parser.add_argument_group("reloading", "With --reload, the application runs in a child process that is replaced whenever a watched file changes.")
@@ -48,12 +56,44 @@ class CLI:
         return parser
 
     @classmethod
+    def mode(cls, text: str) -> int:
+        """A file mode written in octal, as ``chmod`` takes it."""
+        if not (text.isascii() and text) or any(digit not in "01234567" for digit in text):
+            raise argparse.ArgumentTypeError(f"{text!r} is not an octal mode")
+        mode = int(text, 8)
+        if mode > 0o777:
+            raise argparse.ArgumentTypeError(f"{text!r} is more than a file's permission bits (777)")
+        return mode
+
+    @classmethod
+    def trusted_proxies(cls, text: str) -> TrustedProxies:
+        """The proxies ``--forwarded-allow-ips`` names. Raises
+        :class:`ValueError` for an entry that is not an address or network."""
+        networks: List[str] = []
+        unix = False
+        for entry in (part.strip() for part in text.split(",")):
+            if not entry:
+                continue
+            if entry == "*":
+                networks.extend(["0.0.0.0/0", "::/0"])
+                unix = True
+            elif entry == "unix":
+                unix = True
+            else:
+                networks.append(entry)
+        try:
+            return TrustedProxies(networks, unix=unix)
+        except soyokaze.Error as error:
+            raise ValueError(f"--forwarded-allow-ips {text!r}: {error}") from None
+
+    @classmethod
     def binds(cls, arguments: argparse.Namespace) -> List[Bind]:
-        """Where the arguments say to listen. Raises :class:`ValueError` for
-        a bind that does not parse, or ``--http3`` without a TCP bind."""
+        """Where the arguments say to listen, beside the sockets ``--fd``
+        hands over. Raises :class:`ValueError` for a bind that does not
+        parse, or ``--http3`` without a TCP bind."""
         binds = [Bind.parse(text) for text in arguments.bind]
         binds.extend(Bind.UDS(path) for path in arguments.uds)
-        shorthand = arguments.host is not None or arguments.port is not None or not binds
+        shorthand = arguments.host is not None or arguments.port is not None or not (binds or arguments.fd)
         if shorthand:
             host = arguments.host if arguments.host is not None else cls.HOST
             port = arguments.port if arguments.port is not None else cls.PORT
@@ -78,16 +118,39 @@ class CLI:
         for directory in arguments.reload_dir:
             if not os.path.isdir(directory):
                 raise ValueError(f"--reload-dir {directory!r} is not a directory")
+        if arguments.workers < 1:
+            raise ValueError("--workers is one or more")
+        if arguments.workers > 1:
+            if arguments.reload:
+                raise ValueError("--reload runs one server process, which it restarts; use --workers without it")
+            if arguments.fd:
+                raise ValueError("--fd hands sockets to one server process; --workers opens its own for every worker")
+            if any(bind.kind == PortKind.QUIC for bind in binds):
+                # Every packet of a QUIC connection has to reach the process
+                # holding its state, which sharing one UDP socket between
+                # processes does not do.
+                raise ValueError("HTTP/3 (QUIC) is served by one process; drop --workers or the QUIC bind")
+        if arguments.reload and arguments.fd:
+            raise ValueError("--fd hands sockets to this process, which --reload does not serve from; use one or the other")
+        if arguments.certificate is None and any(inherited.kind == PortKind.QUIC for inherited in arguments.fd):
+            raise ValueError("HTTP/3 (QUIC) needs --certificate and --key")
         for option, descriptor in (("--ready-fd", arguments.ready_fd), ("--stop-fd", arguments.stop_fd)):
             if descriptor is None:
                 continue
             if arguments.reload:
                 raise ValueError(f"{option} belongs to the server process, which --reload restarts; use one or the other")
+            if arguments.workers > 1:
+                raise ValueError(f"{option} belongs to a server process, which --workers starts several of; use one or the other")
             try:
                 os.fstat(descriptor)
             except OSError:
                 raise ValueError(f"{option} {descriptor} is not an open file descriptor") from None
-        Serving.plan(binds, None)
+        for inherited in arguments.fd:
+            inherited.bind()
+        if arguments.forwarded_allow_ips is not None:
+            cls.trusted_proxies(arguments.forwarded_allow_ips)
+        if binds:
+            Serving.plan(binds, None)
 
     @classmethod
     def load(cls, name: str) -> Akikaze:
@@ -129,7 +192,11 @@ class CLI:
                 loop.call_soon_threadsafe(logger.info, line)
 
         certificate, key = identity
-        return ServerConfig(certificate=certificate, key=key, shutdown_timeout=arguments.shutdown_timeout, observer=observe if arguments.access_log else None)
+        config = ServerConfig(certificate=certificate, key=key, shutdown_timeout=arguments.shutdown_timeout, observer=observe if arguments.access_log else None)
+        if arguments.uds_mode is not None:
+            config.uds_mode = arguments.uds_mode
+        config.server_header = arguments.server_header
+        return config
 
     @classmethod
     async def serve(cls, application: Akikaze, arguments: argparse.Namespace, binds: List[Bind], identity: Tuple[Optional[bytes], Optional[bytes]], logger: Logger) -> None:
@@ -139,7 +206,13 @@ class CLI:
             cls.stop_on_end_of_file(arguments.stop_fd)
 
         def ready(serving: Serving) -> None:
-            for bind in serving.bound():
+            if arguments.fd:
+                # A worker of --workers, or a process a service manager
+                # started: whoever opened the sockets says where they are.
+                logger.info(f"Serving {', '.join(str(inherited) for inherited in arguments.fd)} in process {os.getpid()}")
+            # The inherited sockets come after the binds (Serving.start).
+            bound = serving.bound()
+            for bind in bound[:len(bound) - len(arguments.fd)]:
                 scheme = "https" if tls else "http"
                 if bind.kind == PortKind.QUIC:
                     scheme = "https, HTTP/3"
@@ -148,7 +221,7 @@ class CLI:
                 os.write(arguments.ready_fd, b"\n")
                 os.close(arguments.ready_fd)
 
-        await application.serve_until_signalled(binds, config, ready=ready)
+        await application.serve_until_signalled(binds, config, ready=ready, inherited=arguments.fd)
 
     @classmethod
     def stop_on_end_of_file(cls, descriptor: int) -> None:
@@ -181,6 +254,52 @@ class CLI:
         return Reloader(command, watcher, interval=arguments.reload_interval, overlap=overlap, report=logger.info)
 
     @classmethod
+    def worker_command(cls, arguments: argparse.Namespace, inherited: List[Inherited], ready: int, lifeline: int) -> List[str]:
+        """The command one worker of ``--workers`` runs: this command for
+        the sockets the workers share, with the options that shape serving
+        and none that say where to listen."""
+        command = [sys.executable, "-m", "akikaze", arguments.app]
+        for socket in inherited:
+            command.extend(["--fd", str(socket)])
+        if arguments.certificate is not None:
+            command.extend(["--certificate", arguments.certificate, "--key", arguments.key])
+        if arguments.shutdown_timeout is not None:
+            command.extend(["--shutdown-timeout", repr(arguments.shutdown_timeout)])
+        if not arguments.access_log:
+            command.append("--no-access-log")
+        if not arguments.server_header:
+            command.append("--no-server-header")
+        if arguments.forwarded_allow_ips is not None:
+            command.extend(["--forwarded-allow-ips", arguments.forwarded_allow_ips])
+        command.extend(["--no-reload", "--ready-fd", str(ready), "--stop-fd", str(lifeline)])
+        return command
+
+    @classmethod
+    def supervise(cls, arguments: argparse.Namespace, binds: List[Bind], logger: Logger) -> int:
+        """Binds ``binds`` and serves them with ``--workers`` processes;
+        the exit status is as :meth:`main` documents."""
+        config = ServerConfig()
+        if arguments.uds_mode is not None:
+            config.uds_mode = arguments.uds_mode
+        try:
+            opened = Serving.open(binds, config)
+        except BindError as error:
+            logger.error(str(error))
+            return Reloader.UNSERVABLE
+        try:
+            tls = arguments.certificate is not None
+            for bind in opened.binds:
+                logger.info(f"Serving on {bind} ({'https' if tls else 'http'}) with {arguments.workers} workers")
+            inherited = opened.inherited()
+
+            def command(ready: int, lifeline: int) -> List[str]:
+                return cls.worker_command(arguments, inherited, ready, lifeline)
+
+            return asyncio.run(Workers(command, arguments.workers, opened.descriptors(), report=logger.info).run())
+        finally:
+            opened.close()
+
+    @classmethod
     def main(cls, argv: Optional[List[str]] = None) -> int:
         """Runs the command; the exit status is 0 when stopped by a signal,
         1 when the application cannot be imported, 2 for wrong arguments and
@@ -206,6 +325,10 @@ class CLI:
             asyncio.run(cls.reloader(arguments, given, binds, logger).run())
             logger.info("Stopped")
             return 0
+        if arguments.workers > 1:
+            status = cls.supervise(arguments, binds, logger)
+            logger.info("Stopped")
+            return status
         try:
             application = cls.load(arguments.app)
         except (ImportError, ValueError) as error:
@@ -213,6 +336,8 @@ class CLI:
             # traceback, which is what finding it needs.
             logger.error(f"Cannot load {arguments.app!r}: {error}")
             return 1
+        if arguments.forwarded_allow_ips is not None:
+            application.trusted_proxies = cls.trusted_proxies(arguments.forwarded_allow_ips)
         try:
             asyncio.run(cls.serve(application, arguments, binds, identity, logger))
         except BindError as error:

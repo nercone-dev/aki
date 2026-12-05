@@ -12,7 +12,11 @@ What differs:
 | Pydantic models | Dataclasses, converted by `Converter` | No dependency beyond Soyokaze. |
 | `APIRouter` | `Router` | |
 | `uvicorn main:app` | `akikaze main:app` | Soyokaze is the server. |
-| `--uds`, `--reload` | The same, and `--bind` for any number of TCP, QUIC and Unix socket binds | |
+| `--uds`, `--reload`, `--workers` | The same, and `--bind` for any number of TCP, QUIC and Unix socket binds | |
+| `--forwarded-allow-ips` (uvicorn trusts `127.0.0.1` by default) | The same, trusting nobody by default; `request.remote()` is the client | A server should not believe forwarding fields it was not told to. |
+| `--no-server-header` (`server_header=False`) | The same | Leaves out `Server: Soyokaze`; a `Server` the application sets is kept. |
+| `request.client` | `request.remote()` (or `request.client`, the peer as text) | |
+| `--fd` | `--fd tcp:3` names the kind of socket | Checked rather than guessed. |
 | `uvicorn.run(app, host=..., port=...)` | `app.run("tcp://HOST:PORT", ...)` | One form for every kind of bind. |
 | `--host localhost` | An IP address: `127.0.0.1` or `::1` | Soyokaze does not resolve names. |
 | First route added wins | Routes without parameters win, then the rest in order | `/users/me` works whatever the order. |

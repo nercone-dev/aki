@@ -6,8 +6,9 @@ from typing import Any, AsyncContextManager, Awaitable, Callable, Dict, List, Op
 
 import soyokaze
 from soyokaze import CloseCode, JSONResponse, Port, Response, ServerConfig, WebSocketConnection
+from soyokaze.forwarded import TrustedProxies
 
-from .bind import Bind
+from .bind import Bind, Inherited
 from .dependant import RequestContext
 from .exceptions import HTTPException, RequestValidationError, WebSocketException
 from .params import Depends
@@ -35,10 +36,12 @@ class Akikaze(Router, soyokaze.Handler):
     Soyokaze's switch: ``False`` refuses WebSocket handshakes from pages on
     other hosts. ``form_limits`` bound the forms read for :class:`Form`
     parameters. ``json_max_depth`` is how deeply a JSON body may nest arrays
-    and objects; a deeper one is answered ``422``.
+    and objects; a deeper one is answered ``422``. ``trusted_proxies`` are
+    the reverse proxies whose forwarding fields :meth:`Request.remote`
+    believes; ``None`` believes none.
     """
 
-    def __init__(self, *, dependencies: Sequence[Depends] = (), lifespan: Optional[Lifespan] = None, websocket_any_origin: bool = False, form_limits: Optional[soyokaze.MultipartLimits] = None, json_max_depth: int = RequestContext.JSON_MAX_DEPTH) -> None:
+    def __init__(self, *, dependencies: Sequence[Depends] = (), lifespan: Optional[Lifespan] = None, websocket_any_origin: bool = False, form_limits: Optional[soyokaze.MultipartLimits] = None, json_max_depth: int = RequestContext.JSON_MAX_DEPTH, trusted_proxies: Optional[TrustedProxies] = None) -> None:
         Router.__init__(self, dependencies=dependencies)
         self.middlewares: List[Middleware] = []
         self.chain: Handler = self.dispatch
@@ -50,6 +53,7 @@ class Akikaze(Router, soyokaze.Handler):
         self.websocket_any_origin: bool = websocket_any_origin
         self.form_limits: Optional[soyokaze.MultipartLimits] = form_limits
         self.json_max_depth: int = json_max_depth
+        self.trusted_proxies: Optional[TrustedProxies] = trusted_proxies
 
     @staticmethod
     def wrap_middleware(middleware: Middleware, next_handler: Handler) -> Handler:
@@ -136,8 +140,15 @@ class Akikaze(Router, soyokaze.Handler):
                 raise
             return await handler(request, error)
 
+    def extend(self, request: soyokaze.Request) -> Request:
+        """``request`` as an Akikaze request, with this application's
+        :attr:`trusted_proxies`."""
+        extended = Request.of(request)
+        extended.trusted_proxies = self.trusted_proxies
+        return extended
+
     async def on_request(self, request: soyokaze.Request) -> Response:
-        return await self.chain(Request.of(request))
+        return await self.chain(self.extend(request))
 
     async def accept_websocket(self, request: soyokaze.Request) -> bool:
         segments = PathPattern.split(request.path())
@@ -147,7 +158,7 @@ class Akikaze(Router, soyokaze.Handler):
         return route is not None
 
     async def on_websocket(self, websocket: WebSocketConnection, request: soyokaze.Request) -> None:
-        extended = Request.of(request)
+        extended = self.extend(request)
         segments = PathPattern.split(extended.path())
         route, params = self.match_websocket(segments) if segments is not None else (None, {})
         if route is None:
@@ -171,7 +182,7 @@ class Akikaze(Router, soyokaze.Handler):
             return contextlib.nullcontext()
         return self.lifespan(self)
 
-    async def serve(self, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None, *, ready: Optional[Callable[[Serving], None]] = None) -> None:
+    async def serve(self, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None, *, ready: Optional[Callable[[Serving], None]] = None, inherited: Sequence[Inherited] = ()) -> None:
         """Serves on every bind until the task running this is cancelled.
 
         ``binds`` are :class:`Bind` objects, their text (``"tcp://[::]:8000"``,
@@ -185,12 +196,14 @@ class Akikaze(Router, soyokaze.Handler):
         a bind fails, the lifespan is left the same way before
         :class:`BindError` is raised.
         ``ready`` is called with the :class:`Serving` once every bind
-        listens, to learn the ports bound.
+        listens, to learn the ports bound. ``inherited`` are sockets this
+        process was handed open, served beside ``binds``, which may then be
+        empty (see :meth:`Serving.start`).
         """
         stopped: Optional[BaseException] = None
         async with self.lifespan_context():
             try:
-                serving = await Serving.start(self, binds, config)
+                serving = await Serving.start(self, binds, config, inherited=inherited)
             except Exception as error:
                 # Binding failed: leave the lifespan as on a normal exit, so
                 # what it started is stopped, then raise the failure.
@@ -206,7 +219,7 @@ class Akikaze(Router, soyokaze.Handler):
         if stopped is not None:
             raise stopped
 
-    async def serve_until_signalled(self, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None, *, ready: Optional[Callable[[Serving], None]] = None) -> None:
+    async def serve_until_signalled(self, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None, *, ready: Optional[Callable[[Serving], None]] = None, inherited: Sequence[Inherited] = ()) -> None:
         """:meth:`serve` until the process receives ``SIGINT`` or ``SIGTERM``,
         then returns once the servers have closed and the lifespan is left.
 
@@ -233,7 +246,7 @@ class Akikaze(Router, soyokaze.Handler):
         for number in numbers:
             loop.add_signal_handler(number, stop)
         try:
-            await self.serve(binds, config, ready=ready)
+            await self.serve(binds, config, ready=ready, inherited=inherited)
         except asyncio.CancelledError:
             if not signalled.is_set():
                 raise

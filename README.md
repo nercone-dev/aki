@@ -40,7 +40,9 @@ akikaze main:app -b tcp://[::]:443 -b quic://[::]:443 -b unix:/run/app.sock --ce
 - Dependencies (`Depends`), including ones that `yield` for cleanup.
 - Routers with prefixes, middleware, exception handlers, WebSocket routes and a
   lifespan.
-- Any number of TCP, QUIC and Unix domain socket binds, on any addresses.
+- Any number of TCP, QUIC and Unix domain socket binds, on any addresses,
+  served by one process or several (`--workers`).
+- Forwarding fields believed from the proxies you name (`--forwarded-allow-ips`).
 - `--reload` restarts on changes, keeping the old code serving until the new
   code listens where the platform allows.
 - HTTP/1.1, HTTP/2 and HTTP/3, TLS and WebSocket come from Soyokaze.

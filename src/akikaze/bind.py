@@ -1,8 +1,10 @@
 import ipaddress
 import os
+import socket
 from typing import Dict, Optional, Tuple, Union
 
-from soyokaze import Port, PortKind
+from soyokaze import Port, PortKind, TransportKind
+from soyokaze.api.server import RawSocket
 
 class Bind:
     """Where a server listens: a transport and an address on it.
@@ -186,3 +188,87 @@ class Bind:
 
     def __hash__(self) -> int:
         return hash((self.kind, self.port, self.host, self.path))
+
+class Inherited:
+    """A socket this process was handed open, by its descriptor: one a parent
+    process bound and left to it (``akikaze --workers`` does this for each
+    worker), or one a service manager opened.
+
+    ``kind`` says what the socket is to carry, and it is checked rather than
+    trusted when the socket is taken up (:meth:`bind`, :meth:`raw`). Written
+    as text (:meth:`parse`, :meth:`__str__`)::
+
+        tcp:3     a listening TCP socket on descriptor 3
+        unix:4    a listening Unix domain socket on descriptor 4
+        quic:5    a UDP socket, for QUIC, on descriptor 5
+    """
+
+    NAMES: Dict[str, PortKind] = {"tcp": PortKind.TCP, "unix": PortKind.UDS, "quic": PortKind.QUIC}
+
+    def __init__(self, kind: PortKind, descriptor: int) -> None:
+        if not isinstance(descriptor, int) or isinstance(descriptor, bool):
+            raise TypeError(f"a descriptor is an int, not {type(descriptor).__name__}")
+        if descriptor < 0:
+            raise ValueError(f"{descriptor} is not a descriptor")
+        self.kind: PortKind = PortKind(kind)
+        self.descriptor: int = descriptor
+
+    @classmethod
+    def parse(cls, text: str) -> "Inherited":
+        """The socket ``text`` names; see the class for the forms."""
+        name, separator, number = text.partition(":")
+        kind = cls.NAMES.get(name)
+        if not separator or kind is None:
+            raise ValueError(f"{text!r}: write tcp:FD, unix:FD or quic:FD")
+        if not (number.isascii() and number.isdigit()):
+            raise ValueError(f"{text!r}: the descriptor {number!r} is not a number")
+        return cls(kind, int(number))
+
+    def bind(self) -> Bind:
+        """Where the socket is bound, read from the socket itself.
+
+        Raises :class:`ValueError` when the descriptor is not a socket of
+        the kind it was named as: a Unix one named ``tcp``, say.
+        """
+        try:
+            probe = socket.socket(fileno=os.dup(self.descriptor))
+        except OSError as error:
+            raise ValueError(f"{self}: the descriptor is not an open socket ({error})") from None
+        try:
+            family, kind, address = probe.family, probe.type, probe.getsockname()
+        finally:
+            # Detached rather than closed: the duplicate is closed by hand,
+            # which leaves the inherited descriptor as it was.
+            os.close(probe.detach())
+        stream = kind == socket.SOCK_STREAM
+        if self.kind == PortKind.UDS and stream and family == socket.AF_UNIX:
+            # The name the system reports: for a socket Soyokaze gave a mode,
+            # the temporary one it was bound under before being linked into place.
+            return Bind.UDS(address if isinstance(address, str) and address else f"<descriptor {self.descriptor}>")
+        if self.kind == PortKind.TCP and stream and family in (socket.AF_INET, socket.AF_INET6):
+            return Bind.TCP(address[1], address[0])
+        if self.kind == PortKind.QUIC and kind == socket.SOCK_DGRAM and family in (socket.AF_INET, socket.AF_INET6):
+            return Bind.QUIC(address[1], address[0])
+        raise ValueError(f"{self}: the descriptor is not a {self.kind.name} socket")
+
+    def raw(self) -> RawSocket:
+        """The socket, taken up for a server to adopt; see
+        :meth:`soyokaze.RawSocket.from_descriptor`, which checks it. The
+        descriptor is duplicated, so this one stays open."""
+        transport = TransportKind.QUIC if self.kind == PortKind.QUIC else TransportKind.STREAM
+        return RawSocket.from_descriptor(transport, self.descriptor)
+
+    def __str__(self) -> str:
+        name = next(name for name, kind in Inherited.NAMES.items() if kind == self.kind)
+        return f"{name}:{self.descriptor}"
+
+    def __repr__(self) -> str:
+        return f"Inherited({str(self)!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Inherited):
+            return NotImplemented
+        return (self.kind, self.descriptor) == (other.kind, other.descriptor)
+
+    def __hash__(self) -> int:
+        return hash((self.kind, self.descriptor))

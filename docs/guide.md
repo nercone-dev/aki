@@ -337,8 +337,9 @@ akikaze main:app -b tcp://[::]:443 -b quic://[::]:443 -b unix:/run/app.sock --ce
 ```
 
 The same place named twice is refused rather than bound twice. A Unix
-domain socket is created with mode `0660` (its owner and group may connect)
-and removed when the server stops. A socket file left by a process that
+domain socket is created with mode `0660` (its owner and group may connect;
+`--uds-mode` sets another, `666` for a reverse proxy running as another user
+in another group) and removed when the server stops. A socket file left by a process that
 stopped without removing it is replaced; one that a running server listens
 on is not.
 
@@ -353,6 +354,11 @@ on is not.
 | `--certificate`, `--key` | PEM files; serve over TLS, which also offers HTTP/2. Required for QUIC. |
 | `--shutdown-timeout SECONDS` | How long stopping lets requests finish before aborting them (30 by default; 0 waits as long as they take). |
 | `--no-access-log` | Do not log each request. |
+| `--no-server-header` | Send no `Server: Soyokaze` field on a response the application gave no `Server`. One the application sets is sent either way. |
+| `--uds-mode MODE` | The file mode, in octal, Unix domain sockets are bound at (`660` by default). |
+| `--workers N` | Serve with `N` processes; see below. |
+| `--fd KIND:FD` | Serve a socket this process inherited open on descriptor `FD`: `tcp`, `unix` or `quic` (repeatable); see below. |
+| `--forwarded-allow-ips LIST` | The reverse proxies whose `X-Forwarded-For`, `-Proto` and `-Host` are believed; see [Behind a reverse proxy](#behind-a-reverse-proxy). |
 | `--ready-fd FD` | Write one byte to file descriptor `FD` and close it once every bind listens: how a supervising program learns the server is up. |
 | `--stop-fd FD` | Stop, as on `SIGTERM`, when file descriptor `FD` (the read end of a pipe) reaches end of file: the server stops when the program holding the other end goes, however it went. |
 | `--reload` | Restart when files change; see below. |
@@ -399,6 +405,63 @@ every filesystem, network mounts included. Narrow `--reload-dir` in a large
 tree. Reloading is for development: in production, restart the service
 instead.
 
+### Several processes
+
+```bash
+akikaze main:app --uds /run/app.sock --workers 4
+```
+
+Python runs one thread of Python code at a time in a process, so one process
+answers as many requests as one core lets its handlers. With `--workers N`, the
+command binds every bind itself, then starts `N` processes that inherit the
+sockets (as `--fd`) and accept from them, so the kernel hands each connection
+to whichever process is free. This is the only way several processes can serve
+one Unix domain socket, which takes one listener, and it needs no
+`SO_REUSEPORT` on TCP. The supervising process imports nothing and serves
+nothing.
+
+- Every worker imports the application and enters its lifespan, so a lifespan
+  runs once per worker.
+- A worker that exits after it listened is replaced. A replacement that exits
+  before it listens is not tried again, so a failure that keeps recurring does
+  not turn into a loop of restarts; once no worker is left the command exits
+  with `1`. A worker that cannot start when the command starts stops the rest,
+  and the command exits with its status (`1` for code that cannot be imported).
+- `SIGINT` or `SIGTERM` stops every worker as `SIGTERM` stops one (finishing
+  requests, leaving the lifespan); a second one kills them. If the command is
+  killed, the workers stop on their own (`--stop-fd`).
+- Not with `--reload`, which restarts one process, and not with a QUIC bind:
+  every packet of a QUIC connection has to reach the process that holds its
+  state, which processes sharing one UDP socket do not ensure.
+
+`--fd KIND:FD` serves a socket the process was handed open, which is how each
+worker is started. A service manager that opens sockets (systemd's socket
+activation, say) can start the command with it too. The socket is checked
+against `KIND` rather than trusted.
+
+### Behind a reverse proxy
+
+A request that came through a reverse proxy arrives from the proxy, which says
+whom it came from in `X-Forwarded-For` (and the protocol and host in
+`X-Forwarded-Proto` and `-Host`). Anybody can write those fields, so they count
+only from proxies you name:
+
+```bash
+akikaze main:app --uds /run/app.sock --forwarded-allow-ips unix
+akikaze main:app --port 8000 --forwarded-allow-ips 127.0.0.1,10.0.0.0/8
+```
+
+`LIST` is addresses and networks separated by commas, `unix` for a peer on a
+Unix domain socket, or `*` for every peer (only for a server nothing but the
+proxy can reach). In code, `Akikaze(trusted_proxies=soyokaze.TrustedProxies([...], unix=True))`
+does the same, and the option replaces it.
+
+`request.remote()` is whom the request came from: a
+`soyokaze.forwarded.ForwardedClient` with `address`, `port`, `proto` and `host`,
+read back through the trusted proxies only, or the peer itself when none of
+them forwarded it. `address` is `None` for a peer on a Unix domain socket that
+no trusted proxy forwarded.
+
 ### From Python
 
 ```python
@@ -418,7 +481,10 @@ binds with the ports actually bound. A bind that cannot be listened on raises
 `BindError` (with Soyokaze's error as its cause), after the binds already
 listening are closed.
 
-`Serving.start(handler, binds, config)` is the part that listens, for any
+`Serving.open(binds, config)` binds without serving and keeps the sockets
+open (an `Opened`) for processes to inherit, and `Serving.adopt(handler,
+inherited, config)` serves sockets handed over as `Inherited`; `Workers` runs
+the processes of `--workers`. `Serving.start(handler, binds, config)` is the part that listens, for any
 `soyokaze.Handler`: Soyokaze binds every port of one server to one address,
 so it starts a server for each host. An application is a `soyokaze.Handler`,
 so `soyokaze.Server(config).serve(app, ports)` serves it too (without the

@@ -6,8 +6,9 @@ from typing import Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import soyokaze
 from soyokaze import Port, PortKind, ServerConfig, ServerHandle
+from soyokaze.api.server import RawSocket
 
-from .bind import Bind
+from .bind import Bind, Inherited
 
 class BindError(Exception):
     """A bind could not be listened on: the address is in use, not this
@@ -78,15 +79,17 @@ class Serving:
         return plan
 
     @classmethod
-    async def start(cls, handler: soyokaze.Handler, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None) -> "Serving":
+    async def start(cls, handler: soyokaze.Handler, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None, *, inherited: Sequence[Inherited] = ()) -> "Serving":
         """Starts serving ``handler`` on every bind; see :meth:`plan`.
 
         ``config`` applies to every server; its ``address`` is what a bind
         without a host (and a plain :class:`soyokaze.Port`) listens on.
+        ``inherited`` are sockets this process was handed open, served as
+        :meth:`adopt` serves them, by one more server after the binds'.
         When any bind fails, the servers already started are closed before
         :class:`BindError` is raised, so nothing is left listening.
         """
-        plan = cls.plan(binds, config)
+        plan = cls.plan(binds, config) if binds or not inherited else []
         serving = cls([], [], [], {})
         try:
             for made, members in plan:
@@ -104,6 +107,11 @@ class Serving:
                         path = os.path.abspath(bind.path or "")
                         status = os.stat(path)
                         serving.sockets[path] = (status.st_dev, status.st_ino)
+            if inherited:
+                adopted = await cls.adopt(handler, inherited, config)
+                serving.servers.extend(adopted.servers)
+                serving.handles.extend(adopted.handles)
+                serving.groups.extend(adopted.groups)
         except BaseException as error:
             try:
                 await serving.close(None)
@@ -112,6 +120,61 @@ class Serving:
                 error.__context__ = closing
             raise
         return serving
+
+    @classmethod
+    def open(cls, binds: Sequence[Union[Bind, Port, str]], config: Optional[ServerConfig] = None) -> "Opened":
+        """Binds every bind without serving it, for processes to inherit:
+        see :class:`Opened`, and :meth:`adopt` for serving the sockets.
+
+        The binds are planned as :meth:`start` plans them. Each socket is
+        bound without ``SO_REUSEPORT``, whatever ``config`` says: the
+        processes share the one socket, and with it on, any other process of
+        the same user could bind the port too and take a share of the
+        connections. When any bind fails, what was opened is closed before
+        :class:`BindError` is raised.
+        """
+        opened = Opened()
+        try:
+            for made, members in cls.plan(binds, config):
+                made.reuseport = False
+                server = soyokaze.Server(made)
+                for bind in members:
+                    try:
+                        raw = server.open(bind.to_port())
+                    except (soyokaze.Error, OSError) as error:
+                        raise BindError(f"cannot listen on {bind}: {error}") from error
+                    if bind.kind != PortKind.UDS:
+                        # Soyokaze reports the port the kernel chose for zero.
+                        bind = Bind(bind.kind, port=raw.port, host=bind.host)
+                    opened.add(bind, raw)
+        except BaseException:
+            opened.close()
+            raise
+        return opened
+
+    @classmethod
+    async def adopt(cls, handler: soyokaze.Handler, sockets: Sequence[Inherited], config: Optional[ServerConfig] = None) -> "Serving":
+        """Serves ``handler`` on sockets this process was handed open; see
+        :class:`Inherited`. One server takes them all: ``config``'s
+        ``address``, ``reuseport`` and ``uds_mode`` shape binding, so they
+        do not apply. The socket files are the opener's, so :meth:`close`
+        leaves them.
+
+        Raises :class:`ValueError` for a descriptor that is not a socket of
+        the kind it is named as, and :class:`BindError` when Soyokaze cannot
+        serve one.
+        """
+        if not sockets:
+            raise ValueError("there is nowhere to listen")
+        binds = [inherited.bind() for inherited in sockets]
+        made = config if config is not None else ServerConfig()
+        server = soyokaze.Server(made)
+        try:
+            handle = await server.adopt(handler, [inherited.raw() for inherited in sockets])
+        except (soyokaze.Error, OSError) as error:
+            listed = ", ".join(str(inherited) for inherited in sockets)
+            raise BindError(f"cannot serve {listed}: {error}") from error
+        return cls([binds], [server], [handle], {})
 
     @property
     def binds(self) -> List[Bind]:
@@ -182,6 +245,60 @@ class Serving:
                 continue
             except OSError as error:
                 # One file that cannot be removed does not keep the others.
+                failures.append(error)
+        if failures:
+            raise failures[0]
+
+class Opened:
+    """Sockets bound for other processes to serve: what :meth:`Serving.open`
+    returns.
+
+    Each socket stays open for as long as this does, so that processes
+    started later (a worker replacing one that died) can inherit it too.
+    :meth:`close` closes them and removes the Unix domain socket files they
+    were bound at, unless another socket has been bound at the path since,
+    as :meth:`Serving.close` does.
+    """
+
+    def __init__(self) -> None:
+        self.binds: List[Bind] = []
+        """Where each socket is bound, the port the kernel chose for zero
+        filled in."""
+        self.sockets: List[RawSocket] = []
+        self.files: Dict[str, Tuple[int, int]] = {}
+        """The socket files created, by absolute path, with the device and
+        inode they were created as."""
+
+    def add(self, bind: Bind, raw: RawSocket) -> None:
+        self.binds.append(bind)
+        self.sockets.append(raw)
+        if bind.kind == PortKind.UDS:
+            path = os.path.abspath(bind.path or "")
+            status = os.stat(path)
+            self.files[path] = (status.st_dev, status.st_ino)
+
+    def inherited(self) -> List[Inherited]:
+        """Each socket as a process that inherits its descriptor names it."""
+        return [Inherited(bind.kind, raw.descriptor) for bind, raw in zip(self.binds, self.sockets)]
+
+    def descriptors(self) -> List[int]:
+        """The descriptors a process serving these sockets inherits."""
+        return [raw.descriptor for raw in self.sockets]
+
+    def close(self) -> None:
+        """Closes every socket and removes the files created; the first
+        failure to remove one is raised once every other is gone."""
+        self.sockets = []
+        failures: List[OSError] = []
+        files, self.files = self.files, {}
+        for path, identity in files.items():
+            try:
+                status = os.stat(path)
+                if (status.st_dev, status.st_ino) == identity:
+                    os.unlink(path)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
                 failures.append(error)
         if failures:
             raise failures[0]
