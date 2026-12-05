@@ -235,6 +235,22 @@ imported, registrations in other libraries and C extensions all survive. A
 reload that sometimes runs a mix of old and new code is worse than a slower
 one, so `Reloader` starts a fresh interpreter, as uvicorn and Django do.
 
+A fresh interpreter still reads cached bytecode. Python accepts a
+timestamp-based `.pyc` when the source's modification time, truncated to
+whole seconds, and its size match those recorded in it
+(`importlib._bootstrap_external._validate_timestamp_pyc`). An edit that
+keeps the size (`1` to `2`) saved within the same second as the previous
+import therefore started the old code: the watcher saw the change (it
+compares nanoseconds and the inode) but the child imported the stale
+bytecode. This was found as a CI failure on Linux that did not happen on a
+machine with `PYTHONDONTWRITEBYTECODE` set. So before every restart
+`Reloader.forget_bytecode` removes the cache of each changed source, at every
+optimization level, for the running interpreter's cache tag (the command's
+children run `sys.executable`). Considered: `PYTHONDONTWRITEBYTECODE` for
+the children (does not stop them from reading a stale cache written
+earlier), and a fresh `PYTHONPYCACHEPREFIX` per child (recompiles the
+standard library and every dependency on each restart).
+
 The supervising process never imports the application, so it cannot be
 broken by it. It learns that a child listens from a byte on a pipe
 (`--ready-fd`), not from time passing: a guess either waits too long or

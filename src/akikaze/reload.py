@@ -1,7 +1,10 @@
 import asyncio
 import fnmatch
+import importlib.machinery
+import importlib.util
 import os
 import signal
+import sys
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 Stamp = Tuple[int, int, int]
@@ -98,6 +101,12 @@ class Reloader:
     the old process is stopped first. Without ``overlap`` it always is: a
     Unix domain socket can be bound by one process at a time.
 
+    Before a restart, the cached bytecode of every changed Python source is
+    removed (:meth:`forget_bytecode`): Python trusts a ``.pyc`` whose
+    recorded source modification time, in whole seconds, and size match, so
+    an edit that keeps the size within the same second would otherwise
+    start the old code.
+
     A process is stopped with ``SIGTERM`` and allowed to finish its
     requests and lifespan. The first ``SIGINT`` or ``SIGTERM`` to the
     reloader stops every process that way, one still starting included, and
@@ -155,6 +164,8 @@ class Reloader:
                 if not changed or self.stop_requested.is_set():
                     continue
                 self.report(f"Changed: {Reloader.describe(changed)}; restarting")
+                for path in Reloader.forget_bytecode(changed):
+                    self.report(f"Cannot remove the cached bytecode of {os.path.relpath(path)}; it may start unchanged")
                 await self.restart()
                 exited_reported = False
         finally:
@@ -197,6 +208,29 @@ class Reloader:
         shown = [os.path.relpath(path) for path in paths[:3]]
         more = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
         return ", ".join(shown) + more
+
+    @classmethod
+    def forget_bytecode(cls, paths: Sequence[str]) -> List[str]:
+        """Removes the bytecode this interpreter caches for each Python
+        source in ``paths`` (at every optimization level), so that the next
+        import compiles the source; other paths are skipped. Returns the
+        sources whose cache could not be removed."""
+        failed: List[str] = []
+        if sys.implementation.cache_tag is None:
+            # This interpreter caches no bytecode.
+            return failed
+        for path in paths:
+            if not path.endswith(tuple(importlib.machinery.SOURCE_SUFFIXES)):
+                continue
+            for optimization in ("", 1, 2):
+                try:
+                    os.remove(importlib.util.cache_from_source(path, optimization=optimization))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed.append(path)
+                    break
+        return failed
 
     async def restart(self) -> None:
         old = self.current if self.current is not None and self.current.returncode is None else None

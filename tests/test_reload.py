@@ -1,5 +1,7 @@
 import asyncio
+import importlib.util
 import os
+import py_compile
 import signal
 import socket
 import subprocess
@@ -19,6 +21,16 @@ def touch(path: Path, text: str) -> None:
     path.write_text(text)
     # Some filesystems keep modification times to the second; a different
     # size is seen whatever the clock does.
+
+def rewrite_within_the_second(path: Path, text: str) -> None:
+    """Writes ``text`` over ``path`` with a modification time in the same
+    whole second as before, as an editor saving twice in a second does:
+    Python's cached bytecode records only the second and the size."""
+    before = os.stat(path).st_mtime_ns
+    path.write_text(text)
+    second, fraction = divmod(before, 1_000_000_000)
+    after = second * 1_000_000_000 + (fraction + 1) % 1_000_000_000
+    os.utime(path, ns=(after, after))
 
 class TestWatcher:
     def test_created_changed_removed(self, tmp_path: Path) -> None:
@@ -183,9 +195,38 @@ class TestStopFD:
                 process.kill()
                 process.wait()
 
+class TestForgetBytecode:
+    def test_removes_every_optimization_level(self, tmp_path: Path) -> None:
+        source = tmp_path / "a.py"
+        source.write_text("x = 1\n")
+        caches = [importlib.util.cache_from_source(str(source), optimization=level) for level in ("", 1, 2)]
+        for level, cache in zip((0, 1, 2), caches):
+            py_compile.compile(str(source), cfile=cache, optimize=level, doraise=True)
+        assert Reloader.forget_bytecode([str(source)]) == []
+        assert not any(os.path.exists(cache) for cache in caches)
+
+    def test_skips_other_files_and_missing_caches(self, tmp_path: Path) -> None:
+        page = tmp_path / "page.html"
+        page.write_text("x")
+        assert Reloader.forget_bytecode([str(page), str(tmp_path / "gone.py")]) == []
+        assert page.exists()
+
+    def test_the_next_import_sees_an_edit_within_the_second(self, tmp_path: Path) -> None:
+        source = tmp_path / "edited.py"
+        source.write_text("VALUE = 1\n")
+        program = [sys.executable, "-c", "import edited; print(edited.VALUE)"]
+        environment = {key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"}
+        assert subprocess.run(program, cwd=tmp_path, env=environment, capture_output=True, text=True, check=True).stdout == "1\n"
+        rewrite_within_the_second(source, "VALUE = 2\n")
+        Reloader.forget_bytecode([str(source)])
+        assert subprocess.run(program, cwd=tmp_path, env=environment, capture_output=True, text=True, check=True).stdout == "2\n"
+
 class TestReloader:
     def test_serves_the_new_code(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.chdir(tmp_path)
+        # The children write bytecode, as by default, so that an edit within
+        # the second is served only if the reloader discards it.
+        monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
         port = free_port()
         source = tmp_path / "main.py"
         source.write_text(APP.format(version=1))
@@ -212,7 +253,7 @@ class TestReloader:
             task = asyncio.create_task(reloader.run())
             client = soyokaze.Client()
             await until(client, 1)
-            source.write_text(APP.format(version=2))
+            rewrite_within_the_second(source, APP.format(version=2))
             await until(client, 2)
             source.write_text("def broken(:\n")
             deadline = time.monotonic() + 20
