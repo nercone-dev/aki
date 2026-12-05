@@ -6,7 +6,7 @@ build-backend = "uv_build"
 name = "akikaze"
 description = "A FastAPI-like web framework built on Soyokaze."
 readme = "README.md"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.10"
 dependencies = [
     "soyokaze>=1.1.0,<2.0.0",
